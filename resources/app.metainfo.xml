@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.derekross.noscrobble</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>noscrobble</name>
+  <summary>Publish your now-playing music to Nostr as a NIP-38 status</summary>
+  <description>
+    <p>
+      A COSMIC panel applet that watches MPRIS media players and publishes the
+      currently playing song as a Nostr user status (NIP-38), signed with a
+      NIP-46 remote signer (bunker URI or nostrconnect QR code).
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.derekross.noscrobble.desktop</launchable>
+  <provides>
+    <binary>noscrobble</binary>
+  </provides>
+</component>

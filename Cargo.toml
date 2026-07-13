@@ -1,0 +1,36 @@
+[package]
+name = "noscrobble"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Publish your now-playing music to Nostr as a NIP-38 status"
+repository = "https://github.com/derekross/noscrobble"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+nostr-sdk = "0.44"
+nostr-connect = "0.44"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+dirs = "6"
+urlencoding = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+features = [
+    "applet",
+    "applet-token",
+    "dbus-config",
+    "multi-window",
+    "tokio",
+    "wayland",
+    "winit",
+]
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,607 @@
+use std::time::Duration;
+
+use cosmic::cosmic_config;
+use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
+use cosmic::iced::window::Id;
+use cosmic::iced::{Alignment, Limits, Subscription};
+use cosmic::prelude::*;
+use cosmic::widget;
+use nostr_sdk::prelude::{Keys, NostrConnectURI};
+
+use crate::config::{APP_ID, Config};
+use crate::mpris::{Snapshot, Track};
+use crate::nostr::{self, Nostr, Session};
+use crate::qr;
+
+/// Delay between detecting a track change and publishing, so rapidly
+/// skipping through tracks doesn't spam the relays.
+const PUBLISH_DEBOUNCE: Duration = Duration::from_secs(3);
+
+pub struct AppModel {
+    core: cosmic::Core,
+    popup: Option<Id>,
+    config_handler: Option<cosmic_config::Config>,
+    config: Config,
+
+    account: Account,
+    bunker_input: String,
+    connecting: bool,
+    login_error: Option<String>,
+    qr: Option<Qr>,
+    qr_waiting: bool,
+
+    /// Deduplicated player base names currently on the bus.
+    players: Vec<String>,
+    /// Dropdown entries: "Any player" followed by `players`.
+    player_options: Vec<String>,
+    tracks: Vec<Track>,
+
+    /// Key of the track currently published as our status, if any.
+    last_published: Option<String>,
+    /// Generation counter used to cancel stale debounced publishes.
+    publish_gen: u64,
+    publish_note: Option<String>,
+}
+
+enum Account {
+    SignedOut,
+    Restoring,
+    Ready(Nostr),
+}
+
+struct Qr {
+    uri: String,
+    svg: widget::icon::Handle,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    TogglePopup,
+    PopupClosed(Id),
+    UpdateConfig(Config),
+    Mpris(Snapshot),
+    ToggleEnabled(bool),
+    PlayerFilterSelected(usize),
+    BunkerInput(String),
+    SubmitBunker,
+    NewQr,
+    CopyQrUri,
+    LoggedIn(Result<(Nostr, Session), String>),
+    Restored(Result<Nostr, String>),
+    SignOut,
+    DebouncedPublish(u64),
+    PublishResult(String, Result<(), String>),
+    ClearResult(Result<(), String>),
+}
+
+impl cosmic::Application for AppModel {
+    type Executor = cosmic::executor::Default;
+    type Flags = ();
+    type Message = Message;
+
+    const APP_ID: &'static str = APP_ID;
+
+    fn core(&self) -> &cosmic::Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut cosmic::Core {
+        &mut self.core
+    }
+
+    fn init(core: cosmic::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Message>>) {
+        let (config_handler, config) = Config::load();
+
+        let mut app = AppModel {
+            core,
+            popup: None,
+            config_handler,
+            config,
+            account: Account::SignedOut,
+            bunker_input: String::new(),
+            connecting: false,
+            login_error: None,
+            qr: None,
+            qr_waiting: false,
+            players: Vec::new(),
+            player_options: vec!["Any player".to_owned()],
+            tracks: Vec::new(),
+            last_published: None,
+            publish_gen: 0,
+            publish_note: None,
+        };
+
+        let task = if let Some(session) = nostr::load_session() {
+            app.account = Account::Restoring;
+            let relays = app.config.relays.clone();
+            cosmic::task::future(async move {
+                Message::Restored(Nostr::restore(session, relays).await)
+            })
+        } else {
+            app.start_qr_login()
+        };
+
+        (app, task)
+    }
+
+    fn on_close_requested(&self, id: Id) -> Option<Message> {
+        Some(Message::PopupClosed(id))
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        // Music note while active; stop glyph when publishing is off or
+        // we're signed out, so the panel shows the applet's state at a glance.
+        let icon = if self.config.enabled && matches!(self.account, Account::Ready(_)) {
+            "emblem-music-symbolic"
+        } else {
+            "media-playback-stop-symbolic"
+        };
+        self.core
+            .applet
+            .icon_button(icon)
+            .on_press(Message::TogglePopup)
+            .into()
+    }
+
+    fn view_window(&self, _id: Id) -> Element<'_, Message> {
+        let content = match &self.account {
+            Account::Ready(nostr) => self.view_ready(nostr),
+            Account::Restoring => widget::Column::with_children(vec![Element::from(
+                widget::text::body("Reconnecting to your signer…"),
+            )])
+            .padding(12)
+            .into(),
+            Account::SignedOut => self.view_signed_out(),
+        };
+
+        self.core.applet.popup_container(content).into()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch(vec![
+            crate::mpris::subscription().map(Message::Mpris),
+            self.core()
+                .watch_config::<Config>(APP_ID)
+                .map(|update| Message::UpdateConfig(update.config)),
+        ])
+    }
+
+    fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+        match message {
+            Message::TogglePopup => {
+                return if let Some(p) = self.popup.take() {
+                    destroy_popup(p)
+                } else {
+                    let new_id = Id::unique();
+                    self.popup.replace(new_id);
+                    let mut popup_settings = self.core.applet.get_popup_settings(
+                        self.core.main_window_id().unwrap(),
+                        new_id,
+                        None,
+                        None,
+                        None,
+                    );
+                    popup_settings.positioner.size_limits = Limits::NONE
+                        .max_width(400.0)
+                        .min_width(320.0)
+                        .min_height(160.0)
+                        .max_height(800.0);
+
+                    // Offer a fresh QR if the previous one expired.
+                    let mut tasks = vec![get_popup(popup_settings)];
+                    if matches!(self.account, Account::SignedOut)
+                        && !self.qr_waiting
+                        && !self.connecting
+                    {
+                        tasks.push(self.start_qr_login());
+                    }
+                    Task::batch(tasks)
+                };
+            }
+            Message::PopupClosed(id) => {
+                if self.popup.as_ref() == Some(&id) {
+                    self.popup = None;
+                }
+            }
+            Message::UpdateConfig(config) => {
+                let changed = self.config != config;
+                self.config = config;
+                if changed {
+                    return self.sync_status();
+                }
+            }
+            Message::Mpris(snapshot) => {
+                self.players = snapshot
+                    .players
+                    .iter()
+                    .map(|p| base_player_name(p).to_owned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                self.player_options = std::iter::once("Any player".to_owned())
+                    .chain(self.players.iter().cloned())
+                    .collect();
+                self.tracks = snapshot.tracks;
+                return self.sync_status();
+            }
+            Message::ToggleEnabled(enabled) => {
+                self.set_config(|config, handler| {
+                    let _ = config.set_enabled(handler, enabled);
+                });
+                return self.sync_status();
+            }
+            Message::PlayerFilterSelected(index) => {
+                let filter = if index == 0 {
+                    String::new()
+                } else {
+                    self.player_options
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                self.set_config(|config, handler| {
+                    let _ = config.set_player_filter(handler, filter);
+                });
+                return self.sync_status();
+            }
+            Message::BunkerInput(value) => {
+                self.bunker_input = value;
+            }
+            Message::SubmitBunker => {
+                if self.connecting || self.bunker_input.trim().is_empty() {
+                    return Task::none();
+                }
+                self.connecting = true;
+                self.login_error = None;
+                let uri = self.bunker_input.clone();
+                let relays = self.config.relays.clone();
+                return cosmic::task::future(async move {
+                    Message::LoggedIn(Nostr::login_bunker(uri, relays).await)
+                });
+            }
+            Message::NewQr => {
+                if !self.qr_waiting {
+                    return self.start_qr_login();
+                }
+            }
+            Message::CopyQrUri => {
+                if let Some(qr) = &self.qr {
+                    return cosmic::iced::clipboard::write(qr.uri.clone());
+                }
+            }
+            Message::LoggedIn(result) => {
+                if matches!(self.account, Account::Ready(_)) {
+                    // Another login path won the race; ignore this one.
+                    return Task::none();
+                }
+                match result {
+                    Ok((nostr, session)) => {
+                        if let Err(err) = nostr::save_session(&session) {
+                            tracing::error!(%err, "failed to persist session");
+                        }
+                        self.account = Account::Ready(nostr);
+                        self.connecting = false;
+                        self.qr_waiting = false;
+                        self.qr = None;
+                        self.login_error = None;
+                        self.bunker_input.clear();
+                        return self.sync_status();
+                    }
+                    Err(err) => {
+                        self.connecting = false;
+                        self.qr_waiting = false;
+                        self.login_error = Some(err);
+                    }
+                }
+            }
+            Message::Restored(result) => match result {
+                Ok(nostr) => {
+                    self.account = Account::Ready(nostr);
+                    return self.sync_status();
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "session restore failed");
+                    self.login_error = Some(format!("Session restore failed: {err}"));
+                    self.account = Account::SignedOut;
+                    nostr::delete_session();
+                    return self.start_qr_login();
+                }
+            },
+            Message::SignOut => {
+                nostr::delete_session();
+                let previous = std::mem::replace(&mut self.account, Account::SignedOut);
+                self.last_published = None;
+                self.publish_gen += 1;
+                self.publish_note = None;
+                let mut tasks = vec![self.start_qr_login()];
+                if let Account::Ready(nostr) = previous {
+                    // Best-effort: clear the status before dropping the session.
+                    tasks.push(cosmic::task::future(async move {
+                        Message::ClearResult(nostr.clear_status().await)
+                    }));
+                }
+                return Task::batch(tasks);
+            }
+            Message::DebouncedPublish(generation) => {
+                if generation != self.publish_gen {
+                    return Task::none();
+                }
+                let Account::Ready(nostr) = &self.account else {
+                    return Task::none();
+                };
+                if let Some(track) = self.desired_track() {
+                    let key = track.key();
+                    self.last_published = Some(key.clone());
+                    let nostr = nostr.clone();
+                    return cosmic::task::future(async move {
+                        let result = nostr.publish_track(track).await;
+                        Message::PublishResult(key, result)
+                    });
+                }
+            }
+            Message::PublishResult(key, result) => match result {
+                Ok(()) => {
+                    self.publish_note = Some("Status updated".to_owned());
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "publish failed");
+                    if self.last_published.as_deref() == Some(&key) {
+                        self.last_published = None;
+                    }
+                    self.publish_note = Some(format!("Publish failed: {err}"));
+                }
+            },
+            Message::ClearResult(result) => match result {
+                Ok(()) => {
+                    self.publish_note = Some("Status cleared".to_owned());
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "clear failed");
+                    self.publish_note = Some(format!("Clear failed: {err}"));
+                }
+            },
+        }
+        Task::none()
+    }
+
+    fn style(&self) -> Option<cosmic::iced::theme::Style> {
+        Some(cosmic::applet::style())
+    }
+}
+
+impl AppModel {
+    /// The track that should currently be our published status, if any.
+    fn desired_track(&self) -> Option<Track> {
+        if !self.config.enabled {
+            return None;
+        }
+        self.tracks
+            .iter()
+            .find(|t| t.playing && self.matches_filter(t))
+            .cloned()
+    }
+
+    /// The track shown in the popup: the publishable one if any, else the
+    /// first (filter-matching preferred) track so the user sees why nothing
+    /// is being published.
+    fn display_track(&self) -> Option<&Track> {
+        self.tracks
+            .iter()
+            .find(|t| t.playing && self.matches_filter(t))
+            .or_else(|| self.tracks.iter().find(|t| self.matches_filter(t)))
+            .or_else(|| self.tracks.first())
+    }
+
+    fn matches_filter(&self, track: &Track) -> bool {
+        self.config.player_filter.is_empty()
+            || base_player_name(&track.player) == self.config.player_filter
+    }
+
+    /// Reconcile the published status with the desired one.
+    fn sync_status(&mut self) -> Task<cosmic::Action<Message>> {
+        let Account::Ready(nostr) = &self.account else {
+            return Task::none();
+        };
+
+        match self.desired_track() {
+            Some(track) => {
+                let key = track.key();
+                if self.last_published.as_deref() == Some(&key) {
+                    return Task::none();
+                }
+                self.publish_gen += 1;
+                let generation = self.publish_gen;
+                cosmic::task::future(async move {
+                    tokio::time::sleep(PUBLISH_DEBOUNCE).await;
+                    Message::DebouncedPublish(generation)
+                })
+            }
+            None => {
+                self.publish_gen += 1;
+                if self.last_published.take().is_some() {
+                    let nostr = nostr.clone();
+                    cosmic::task::future(async move {
+                        Message::ClearResult(nostr.clear_status().await)
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    fn set_config(&mut self, set: impl FnOnce(&mut Config, &cosmic_config::Config)) {
+        if let Some(handler) = self.config_handler.clone() {
+            set(&mut self.config, &handler);
+        } else {
+            tracing::warn!("no config handler; changes will not persist");
+        }
+    }
+
+    fn start_qr_login(&mut self) -> Task<cosmic::Action<Message>> {
+        match nostr::new_qr_login(&self.config.connect_relays) {
+            Ok((uri, keys)) => {
+                let uri_string = uri.to_string();
+                match qr::svg_bytes(&uri_string) {
+                    Some(svg) => {
+                        self.qr = Some(Qr {
+                            uri: uri_string,
+                            svg: widget::icon::from_svg_bytes(svg),
+                        });
+                        self.qr_waiting = true;
+                        self.login_error = None;
+                        let relays = self.config.relays.clone();
+                        return cosmic::task::future(async move {
+                            Message::LoggedIn(login_qr(uri, keys, relays).await)
+                        });
+                    }
+                    None => {
+                        self.login_error = Some("Failed to render QR code".to_owned());
+                    }
+                }
+            }
+            Err(err) => {
+                self.login_error = Some(format!("QR login unavailable: {err}"));
+            }
+        }
+        Task::none()
+    }
+
+    fn view_signed_out(&self) -> Element<'_, Message> {
+        let mut children: Vec<Element<'_, Message>> =
+            vec![widget::text::title4("Sign in with Nostr").into()];
+
+        if let Some(qr) = &self.qr {
+            children.push(widget::icon::icon(qr.svg.clone()).size(240).into());
+            children.push(
+                widget::text::caption("Scan with a NIP-46 signer on your phone (e.g. Amber)")
+                    .into(),
+            );
+            children.push(
+                widget::Row::with_children(vec![
+                    widget::button::standard("Copy URI")
+                        .on_press(Message::CopyQrUri)
+                        .into(),
+                    if self.qr_waiting {
+                        Element::from(widget::text::caption("Waiting for signer…"))
+                    } else {
+                        widget::button::standard("New QR code")
+                            .on_press(Message::NewQr)
+                            .into()
+                    },
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        } else {
+            children.push(
+                widget::button::standard("Show QR code")
+                    .on_press(Message::NewQr)
+                    .into(),
+            );
+        }
+
+        children.push(widget::divider::horizontal::default().into());
+        children.push(widget::text::caption("Or paste a bunker URI:").into());
+        children.push(
+            widget::text_input("bunker://…", &self.bunker_input)
+                .on_input(Message::BunkerInput)
+                .on_submit(|_| Message::SubmitBunker)
+                .into(),
+        );
+        children.push(if self.connecting {
+            Element::from(widget::text::caption("Connecting…"))
+        } else {
+            widget::button::suggested("Connect")
+                .on_press(Message::SubmitBunker)
+                .into()
+        });
+
+        if let Some(error) = &self.login_error {
+            children.push(widget::text::caption(error.clone()).into());
+        }
+
+        widget::Column::with_children(children)
+            .padding(12)
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .into()
+    }
+
+    fn view_ready(&self, nostr: &Nostr) -> Element<'_, Message> {
+        let now_playing: Element<'_, Message> = match self.display_track() {
+            Some(track) => {
+                let state = if !track.playing {
+                    "Paused"
+                } else if self.matches_filter(track) {
+                    if self.config.enabled { "Playing" } else { "Playing (publishing off)" }
+                } else {
+                    "Playing (filtered out)"
+                };
+                widget::Column::with_children(vec![
+                    Element::from(widget::text::body(track.display())),
+                    widget::text::caption(format!("{state} · {}", track.player)).into(),
+                ])
+                .spacing(4)
+                .into()
+            }
+            None => widget::text::caption("Nothing playing").into(),
+        };
+
+        let selected_player = if self.config.player_filter.is_empty() {
+            Some(0)
+        } else {
+            self.player_options
+                .iter()
+                .position(|p| p == &self.config.player_filter)
+        };
+
+        let npub = nostr.npub();
+        let npub_short = if npub.len() > 20 {
+            format!("{}…{}", &npub[..12], &npub[npub.len() - 6..])
+        } else {
+            npub
+        };
+
+        let mut list = widget::list_column()
+            .add(widget::settings::item(
+                "Publish now playing",
+                widget::toggler(self.config.enabled).on_toggle(Message::ToggleEnabled),
+            ))
+            .add(widget::settings::item(
+                "Player",
+                widget::dropdown(
+                    &self.player_options,
+                    selected_player,
+                    Message::PlayerFilterSelected,
+                ),
+            ))
+            .add(now_playing);
+
+        if let Some(note) = &self.publish_note {
+            list = list.add(widget::text::caption(note.clone()));
+        }
+
+        list = list.add(widget::settings::item(
+            npub_short,
+            widget::button::destructive("Sign out").on_press(Message::SignOut),
+        ));
+
+        list.into()
+    }
+}
+
+/// `chromium.instance1314071` → `chromium` (the instance id changes on
+/// every browser restart, so the filter stores the stable base name).
+fn base_player_name(player: &str) -> &str {
+    player.split(".instance").next().unwrap_or(player)
+}
+
+async fn login_qr(
+    uri: NostrConnectURI,
+    keys: Keys,
+    relays: Vec<String>,
+) -> Result<(Nostr, Session), String> {
+    Nostr::login_nostrconnect(uri, keys, relays).await
+}
