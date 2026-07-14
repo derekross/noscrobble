@@ -91,6 +91,8 @@ pub enum Message {
     WindowShown(Id),
     #[cfg(not(target_os = "linux"))]
     WindowClosed(Id),
+    #[cfg(not(target_os = "linux"))]
+    WindowCloseRequested(Id),
 }
 
 impl AppCore {
@@ -143,7 +145,8 @@ impl AppCore {
             | Message::QuitNow
             | Message::WindowOpened(_)
             | Message::WindowShown(_)
-            | Message::WindowClosed(_) => {}
+            | Message::WindowClosed(_)
+            | Message::WindowCloseRequested(_) => {}
             Message::UpdateConfig(config) => {
                 let changed = self.config != config;
                 self.config = config;
@@ -824,6 +827,10 @@ mod windows {
                     }
                     Task::none()
                 }
+                // The X button only requests a close (windows use
+                // `exit_on_close_request: false`); close the window ourselves.
+                // The app stays alive because `exit_on_main_window_closed` is off.
+                Message::WindowCloseRequested(id) => window::close(id),
                 other => {
                     let task = self.app.update(other);
                     self.refresh_icon();
@@ -841,7 +848,10 @@ mod windows {
             }
             let (id, task) = window::open(window::Settings {
                 size: cosmic::iced::Size::new(400.0, 600.0),
+                // Fixed-size tray popup: no resize (disables maximize) and no
+                // minimize button. The X button is handled via CloseRequested.
                 resizable: false,
+                minimizable: false,
                 exit_on_close_request: false,
                 ..Default::default()
             });
@@ -936,13 +946,17 @@ mod windows {
         Icon::from_rgba(rgba, S, S).map_err(|e| e.to_string())
     }
 
-    /// Track window open/close: `Opened` lets an auto-started launch hide its
-    /// boot window; `Closed` (e.g. the user clicks X) lets the next activation
-    /// reopen a fresh popup.
+    /// Track window lifecycle: `Opened` lets an auto-started launch hide its
+    /// boot window; `CloseRequested` (the user clicks X) fires because windows
+    /// use `exit_on_close_request: false`, and we close the window in response;
+    /// `Closed` then lets the next activation reopen a fresh popup.
     fn window_close_events() -> Subscription<Message> {
         event::listen_with(|event, _status, id| match event {
             cosmic::iced::Event::Window(window::Event::Opened { .. }) => {
                 Some(Message::WindowShown(id))
+            }
+            cosmic::iced::Event::Window(window::Event::CloseRequested) => {
+                Some(Message::WindowCloseRequested(id))
             }
             cosmic::iced::Event::Window(window::Event::Closed) => {
                 Some(Message::WindowClosed(id))
