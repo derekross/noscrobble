@@ -1,3 +1,6 @@
+// A tray-resident GUI app: don't spawn a console window on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod config;
 mod nostr;
@@ -25,6 +28,11 @@ fn main() -> cosmic::iced::Result {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        cosmic::app::run::<app::Shell>(cosmic::app::Settings::default(), ())
+        // Tray-resident: closing the window hides to the tray instead of
+        // quitting; the app exits from the tray's Quit item.
+        let settings = cosmic::app::Settings::default()
+            .exit_on_close(false)
+            .size(cosmic::iced::Size::new(400.0, 600.0));
+        cosmic::app::run::<app::Shell>(settings, ())
     }
 }

@@ -71,6 +71,20 @@ pub enum Message {
     DebouncedPublish(u64),
     PublishResult(String, Result<(), String>),
     ClearResult(Result<(), String>),
+
+    // Windows tray shell.
+    #[cfg(not(target_os = "linux"))]
+    TrayActivate,
+    #[cfg(not(target_os = "linux"))]
+    TrayShow,
+    #[cfg(not(target_os = "linux"))]
+    TrayQuit,
+    #[cfg(not(target_os = "linux"))]
+    QuitNow,
+    #[cfg(not(target_os = "linux"))]
+    WindowOpened(Id),
+    #[cfg(not(target_os = "linux"))]
+    WindowClosed(Id),
 }
 
 impl AppCore {
@@ -114,6 +128,14 @@ impl AppCore {
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
             Message::TogglePopup | Message::PopupClosed(_) => {}
+            // Tray-shell messages are handled by the Windows shell, never here.
+            #[cfg(not(target_os = "linux"))]
+            Message::TrayActivate
+            | Message::TrayShow
+            | Message::TrayQuit
+            | Message::QuitNow
+            | Message::WindowOpened(_)
+            | Message::WindowClosed(_) => {}
             Message::UpdateConfig(config) => {
                 let changed = self.config != config;
                 self.config = config;
@@ -269,6 +291,12 @@ impl AppCore {
             },
         }
         Task::none()
+    }
+
+    /// Whether the applet is actively publishing: signed in and enabled.
+    /// Drives the state-reflecting icon on both platforms.
+    fn publishing_active(&self) -> bool {
+        self.config.enabled && matches!(self.account, Account::Ready(_))
     }
 
     /// The track that should currently be our published status, if any.
@@ -577,7 +605,7 @@ mod linux {
         fn view(&self) -> Element<'_, Message> {
             // Music note while active; stop glyph when publishing is off or
             // we're signed out, so the panel shows the state at a glance.
-            let icon = if self.app.config.enabled && matches!(self.app.account, Account::Ready(_)) {
+            let icon = if self.app.publishing_active() {
                 "emblem-music-symbolic"
             } else {
                 "media-playback-stop-symbolic"
@@ -650,16 +678,31 @@ mod linux {
     }
 }
 
-/// Windows: a normal libcosmic window holding the controls. (A tray icon and
-/// tray-anchored popup are a later increment; for now the window shows the
-/// controls directly.)
+/// Windows: a system-tray presence with a window holding the controls. The tray
+/// icon reflects publishing state; left-click toggles the window; the menu shows
+/// or quits (clearing the status first).
 #[cfg(not(target_os = "linux"))]
 mod windows {
+    use std::time::Duration;
+
+    use cosmic::iced::futures::{SinkExt, Stream};
+    use cosmic::iced::{event, window};
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
+
     use super::*;
 
     pub struct Shell {
         core: cosmic::Core,
         app: AppCore,
+        /// Kept alive for the app's lifetime; dropping it removes the icon.
+        tray: Option<TrayIcon>,
+        /// The open popup window, if any. Closing (X) destroys it on this
+        /// platform, so the shell reopens a fresh one on demand.
+        popup: Option<Id>,
+        icon_active: bool,
     }
 
     impl cosmic::Application for Shell {
@@ -679,19 +722,208 @@ mod windows {
 
         fn init(core: cosmic::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Message>>) {
             let (app, task) = AppCore::new();
-            (Shell { core, app }, task)
+            let active = app.publishing_active();
+            // The tray must be created on the event-loop thread, which is here.
+            let tray = match build_tray(active) {
+                Ok(tray) => Some(tray),
+                Err(err) => {
+                    tracing::error!(%err, "failed to create tray icon");
+                    None
+                }
+            };
+            // The window opened at boot is the initial popup.
+            let popup = core.main_window_id();
+            let shell = Shell {
+                core,
+                app,
+                tray,
+                popup,
+                icon_active: active,
+            };
+            (shell, task)
         }
 
         fn view(&self) -> Element<'_, Message> {
+            // Fallback; each popup window renders through `view_window`.
+            widget::container(self.app.content()).padding(12).into()
+        }
+
+        fn view_window(&self, _id: Id) -> Element<'_, Message> {
             widget::container(self.app.content()).padding(12).into()
         }
 
         fn subscription(&self) -> Subscription<Message> {
-            crate::source::subscription().map(Message::NowPlaying)
+            Subscription::batch(vec![
+                crate::source::subscription().map(Message::NowPlaying),
+                tray_subscription(),
+                window_close_events(),
+            ])
         }
 
         fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
-            self.app.update(message)
+            match message {
+                Message::TrayActivate => self.toggle_popup(),
+                Message::TrayShow => self.open_popup(),
+                Message::TrayQuit => self.quit(),
+                Message::QuitNow => {
+                    self.tray = None;
+                    std::process::exit(0)
+                }
+                Message::WindowOpened(id) => window::gain_focus(id),
+                Message::WindowClosed(id) => {
+                    if self.popup == Some(id) {
+                        self.popup = None;
+                    }
+                    Task::none()
+                }
+                other => {
+                    let task = self.app.update(other);
+                    self.refresh_icon();
+                    task
+                }
+            }
         }
+    }
+
+    impl Shell {
+        /// Show the popup, opening a fresh window if none is open.
+        fn open_popup(&mut self) -> Task<cosmic::Action<Message>> {
+            if let Some(id) = self.popup {
+                return window::gain_focus(id);
+            }
+            let (id, task) = window::open(window::Settings {
+                size: cosmic::iced::Size::new(400.0, 600.0),
+                resizable: false,
+                exit_on_close_request: false,
+                ..Default::default()
+            });
+            self.popup = Some(id);
+            task.map(|id| cosmic::Action::App(Message::WindowOpened(id)))
+        }
+
+        fn close_popup(&mut self) -> Task<cosmic::Action<Message>> {
+            match self.popup.take() {
+                Some(id) => window::close(id),
+                None => Task::none(),
+            }
+        }
+
+        fn toggle_popup(&mut self) -> Task<cosmic::Action<Message>> {
+            if self.popup.is_some() {
+                self.close_popup()
+            } else {
+                self.open_popup()
+            }
+        }
+
+        fn quit(&self) -> Task<cosmic::Action<Message>> {
+            // Clear the published status before exiting, if we have one.
+            if let Account::Ready(nostr) = &self.app.account {
+                if self.app.last_published.is_some() {
+                    let nostr = nostr.clone();
+                    return cosmic::task::future(async move {
+                        let _ = nostr.clear_status().await;
+                        Message::QuitNow
+                    });
+                }
+            }
+            cosmic::task::future(async { Message::QuitNow })
+        }
+
+        fn refresh_icon(&mut self) {
+            let active = self.app.publishing_active();
+            if active != self.icon_active {
+                self.icon_active = active;
+                if let (Some(tray), Ok(icon)) = (self.tray.as_ref(), make_icon(active)) {
+                    let _ = tray.set_icon(Some(icon));
+                }
+            }
+        }
+    }
+
+    fn build_tray(active: bool) -> Result<TrayIcon, String> {
+        let menu = Menu::new();
+        menu.append(&MenuItem::with_id("show", "Show noscrobble", true, None))
+            .map_err(|e| e.to_string())?;
+        menu.append(&MenuItem::with_id("quit", "Quit", true, None))
+            .map_err(|e| e.to_string())?;
+        TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            // Menu on right-click only; left-click toggles the window.
+            .with_menu_on_left_click(false)
+            .with_tooltip("noscrobble")
+            .with_icon(make_icon(active)?)
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
+    /// A 32×32 placeholder tray icon: green disc when publishing is active, grey
+    /// when idle. (Real artwork is a later polish item.)
+    fn make_icon(active: bool) -> Result<Icon, String> {
+        const S: usize = 32;
+        let (r, g, b) = if active { (46u8, 204, 113) } else { (128u8, 128, 128) };
+        let center = (S as f32 - 1.0) / 2.0;
+        let radius = 14.0f32;
+        let mut rgba = vec![0u8; S * S * 4];
+        for y in 0..S {
+            for x in 0..S {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                if dx * dx + dy * dy <= radius * radius {
+                    let i = (y * S + x) * 4;
+                    rgba[i] = r;
+                    rgba[i + 1] = g;
+                    rgba[i + 2] = b;
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+        Icon::from_rgba(rgba, S as u32, S as u32).map_err(|e| e.to_string())
+    }
+
+    /// Track when the popup window is destroyed (e.g. the user clicks X) so the
+    /// next activation reopens a fresh one.
+    fn window_close_events() -> Subscription<Message> {
+        event::listen_with(|event, _status, id| {
+            if let cosmic::iced::Event::Window(window::Event::Closed) = event {
+                Some(Message::WindowClosed(id))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn tray_subscription() -> Subscription<Message> {
+        Subscription::run(tray_stream)
+    }
+
+    fn tray_stream() -> impl Stream<Item = Message> {
+        cosmic::iced::stream::channel(
+            16,
+            |mut tx: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
+                // The tray-icon crate delivers events over global channels; poll
+                // them and translate into app messages.
+                loop {
+                    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let _ = tx.send(Message::TrayActivate).await;
+                        }
+                    }
+                    while let Ok(event) = MenuEvent::receiver().try_recv() {
+                        if event.id == "show" {
+                            let _ = tx.send(Message::TrayShow).await;
+                        } else if event.id == "quit" {
+                            let _ = tx.send(Message::TrayQuit).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            },
+        )
     }
 }
