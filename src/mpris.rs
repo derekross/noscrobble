@@ -11,44 +11,10 @@ use cosmic::iced::Subscription;
 use cosmic::iced::futures::{SinkExt, Stream};
 use zbus::zvariant::OwnedValue;
 
+use crate::track::{Snapshot, Track};
+
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Track {
-    /// Player identifier: bus name without the MPRIS prefix,
-    /// e.g. `chromium.instance1314071`.
-    pub player: String,
-    pub artist: String,
-    pub title: String,
-    pub album: Option<String>,
-    /// Track length, when the player reports it.
-    pub length: Option<Duration>,
-    pub playing: bool,
-}
-
-impl Track {
-    pub fn display(&self) -> String {
-        if self.artist.is_empty() {
-            self.title.clone()
-        } else {
-            format!("{} - {}", self.artist, self.title)
-        }
-    }
-
-    /// Key identifying "the same song" across polls.
-    pub fn key(&self) -> String {
-        format!("{}\u{1f}{}", self.artist, self.title)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
-    /// All MPRIS players currently on the bus (for the filter dropdown).
-    pub players: Vec<String>,
-    /// Current track of every player that has one (playing or paused).
-    pub tracks: Vec<Track>,
-}
 
 /// Iced subscription emitting a [`Snapshot`] whenever the state changes.
 pub fn subscription() -> Subscription<Snapshot> {

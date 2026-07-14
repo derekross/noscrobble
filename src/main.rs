@@ -1,8 +1,12 @@
 mod app;
 mod config;
-mod mpris;
 mod nostr;
 mod qr;
+mod source;
+mod track;
+
+#[cfg(target_os = "linux")]
+mod mpris;
 
 fn main() -> cosmic::iced::Result {
     tracing_subscriber::fmt()
@@ -12,5 +16,12 @@ fn main() -> cosmic::iced::Result {
         )
         .init();
 
-    cosmic::applet::run::<app::AppModel>(())
+    #[cfg(target_os = "linux")]
+    {
+        cosmic::applet::run::<app::Shell>(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cosmic::app::run::<app::Shell>(cosmic::app::Settings::default(), ())
+    }
 }

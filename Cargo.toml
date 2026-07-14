@@ -11,7 +11,6 @@ tokio = { version = "1", features = ["full"] }
 nostr-sdk = "0.44"
 nostr-connect = "0.44"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = "0.3"
@@ -20,7 +19,12 @@ urlencoding = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-[dependencies.libcosmic]
+# MPRIS (Linux) talks to the session bus over zbus.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# Linux: COSMIC panel applet (Wayland). Unchanged from the original build.
+[target.'cfg(target_os = "linux")'.dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
 features = [
     "applet",
@@ -31,6 +35,14 @@ features = [
     "wayland",
     "winit",
 ]
+
+# Windows/other: a plain libcosmic winit window. No applet/wayland/dbus-config;
+# no a11y (its pinned accesskit fork does not build on windows-msvc). Proven by
+# the Q-view-reducibility spike (docs/SPIKE-view-reducibility.md).
+[target.'cfg(not(target_os = "linux"))'.dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+default-features = false
+features = ["winit", "wgpu", "multi-window", "tokio"]
 
 [profile.release]
 lto = "thin"

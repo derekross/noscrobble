@@ -1,25 +1,25 @@
 use std::time::Duration;
 
 use cosmic::cosmic_config;
-use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::window::Id;
-use cosmic::iced::{Alignment, Limits, Subscription};
+use cosmic::iced::{Alignment, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nostr_sdk::prelude::{Keys, NostrConnectURI};
 
 use crate::config::{APP_ID, Config};
-use crate::mpris::{Snapshot, Track};
 use crate::nostr::{self, Nostr, Session};
 use crate::qr;
+use crate::track::{Snapshot, Track};
 
 /// Delay between detecting a track change and publishing, so rapidly
 /// skipping through tracks doesn't spam the relays.
 const PUBLISH_DEBOUNCE: Duration = Duration::from_secs(3);
 
-pub struct AppModel {
-    core: cosmic::Core,
-    popup: Option<Id>,
+/// Platform-neutral application state and logic. Holds everything the UI needs
+/// and every domain transition; the platform shells below own only the window
+/// wiring (applet panel + popup on Linux, a window on Windows).
+pub struct AppCore {
     config_handler: Option<cosmic_config::Config>,
     config: Config,
 
@@ -30,7 +30,7 @@ pub struct AppModel {
     qr: Option<Qr>,
     qr_waiting: bool,
 
-    /// Deduplicated player base names currently on the bus.
+    /// Deduplicated player base names currently visible to the source.
     players: Vec<String>,
     /// Dropdown entries: "Any player" followed by `players`.
     player_options: Vec<String>,
@@ -74,27 +74,13 @@ pub enum Message {
     ClearResult(Result<(), String>),
 }
 
-impl cosmic::Application for AppModel {
-    type Executor = cosmic::executor::Default;
-    type Flags = ();
-    type Message = Message;
-
-    const APP_ID: &'static str = APP_ID;
-
-    fn core(&self) -> &cosmic::Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut cosmic::Core {
-        &mut self.core
-    }
-
-    fn init(core: cosmic::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Message>>) {
+impl AppCore {
+    /// Build the initial state and the task that starts sign-in (restore a
+    /// saved session, or begin a fresh QR login).
+    fn new() -> (Self, Task<cosmic::Action<Message>>) {
         let (config_handler, config) = Config::load();
 
-        let mut app = AppModel {
-            core,
-            popup: None,
+        let mut app = AppCore {
             config_handler,
             config,
             account: Account::SignedOut,
@@ -124,85 +110,11 @@ impl cosmic::Application for AppModel {
         (app, task)
     }
 
-    fn on_close_requested(&self, id: Id) -> Option<Message> {
-        Some(Message::PopupClosed(id))
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        // Music note while active; stop glyph when publishing is off or
-        // we're signed out, so the panel shows the applet's state at a glance.
-        let icon = if self.config.enabled && matches!(self.account, Account::Ready(_)) {
-            "emblem-music-symbolic"
-        } else {
-            "media-playback-stop-symbolic"
-        };
-        self.core
-            .applet
-            .icon_button(icon)
-            .on_press(Message::TogglePopup)
-            .into()
-    }
-
-    fn view_window(&self, _id: Id) -> Element<'_, Message> {
-        let content = match &self.account {
-            Account::Ready(nostr) => self.view_ready(nostr),
-            Account::Restoring => widget::Column::with_children(vec![Element::from(
-                widget::text::body("Reconnecting to your signer…"),
-            )])
-            .padding(12)
-            .into(),
-            Account::SignedOut => self.view_signed_out(),
-        };
-
-        self.core.applet.popup_container(content).into()
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch(vec![
-            crate::mpris::subscription().map(Message::Mpris),
-            self.core()
-                .watch_config::<Config>(APP_ID)
-                .map(|update| Message::UpdateConfig(update.config)),
-        ])
-    }
-
+    /// Handle every domain message. Popup lifecycle (`TogglePopup`,
+    /// `PopupClosed`) is owned by the Linux shell and never reaches here.
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
-            Message::TogglePopup => {
-                return if let Some(p) = self.popup.take() {
-                    destroy_popup(p)
-                } else {
-                    let new_id = Id::unique();
-                    self.popup.replace(new_id);
-                    let mut popup_settings = self.core.applet.get_popup_settings(
-                        self.core.main_window_id().unwrap(),
-                        new_id,
-                        None,
-                        None,
-                        None,
-                    );
-                    popup_settings.positioner.size_limits = Limits::NONE
-                        .max_width(400.0)
-                        .min_width(320.0)
-                        .min_height(160.0)
-                        .max_height(800.0);
-
-                    // Offer a fresh QR if the previous one expired.
-                    let mut tasks = vec![get_popup(popup_settings)];
-                    if matches!(self.account, Account::SignedOut)
-                        && !self.qr_waiting
-                        && !self.connecting
-                    {
-                        tasks.push(self.start_qr_login());
-                    }
-                    Task::batch(tasks)
-                };
-            }
-            Message::PopupClosed(id) => {
-                if self.popup.as_ref() == Some(&id) {
-                    self.popup = None;
-                }
-            }
+            Message::TogglePopup | Message::PopupClosed(_) => {}
             Message::UpdateConfig(config) => {
                 let changed = self.config != config;
                 self.config = config;
@@ -364,12 +276,6 @@ impl cosmic::Application for AppModel {
         Task::none()
     }
 
-    fn style(&self) -> Option<cosmic::iced::theme::Style> {
-        Some(cosmic::applet::style())
-    }
-}
-
-impl AppModel {
     /// The track that should currently be our published status, if any.
     fn desired_track(&self) -> Option<Track> {
         if !self.config.enabled {
@@ -465,6 +371,20 @@ impl AppModel {
             }
         }
         Task::none()
+    }
+
+    /// The popup/window body: sign-in, reconnecting, or the ready controls.
+    /// Shared verbatim by both platform shells.
+    fn content(&self) -> Element<'_, Message> {
+        match &self.account {
+            Account::Ready(nostr) => self.view_ready(nostr),
+            Account::Restoring => widget::Column::with_children(vec![Element::from(
+                widget::text::body("Reconnecting to your signer…"),
+            )])
+            .padding(12)
+            .into(),
+            Account::SignedOut => self.view_signed_out(),
+        }
     }
 
     fn view_signed_out(&self) -> Element<'_, Message> {
@@ -604,4 +524,175 @@ async fn login_qr(
     relays: Vec<String>,
 ) -> Result<(Nostr, Session), String> {
     Nostr::login_nostrconnect(uri, keys, relays).await
+}
+
+// ---------------------------------------------------------------------------
+// Shell wiring — one thin `cosmic::Application` per platform. All `cfg` gating
+// for the shell lives here; `AppCore` above is platform-neutral.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+pub use linux::Shell;
+#[cfg(not(target_os = "linux"))]
+pub use windows::Shell;
+
+/// Linux: a COSMIC panel applet with a popup holding the controls.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use cosmic::iced::Limits;
+    use cosmic::iced::platform_specific::shell::wayland::commands::popup::{
+        destroy_popup, get_popup,
+    };
+
+    pub struct Shell {
+        core: cosmic::Core,
+        popup: Option<Id>,
+        app: AppCore,
+    }
+
+    impl cosmic::Application for Shell {
+        type Executor = cosmic::executor::Default;
+        type Flags = ();
+        type Message = Message;
+
+        const APP_ID: &'static str = APP_ID;
+
+        fn core(&self) -> &cosmic::Core {
+            &self.core
+        }
+
+        fn core_mut(&mut self) -> &mut cosmic::Core {
+            &mut self.core
+        }
+
+        fn init(core: cosmic::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Message>>) {
+            let (app, task) = AppCore::new();
+            (Shell { core, popup: None, app }, task)
+        }
+
+        fn on_close_requested(&self, id: Id) -> Option<Message> {
+            Some(Message::PopupClosed(id))
+        }
+
+        fn view(&self) -> Element<'_, Message> {
+            // Music note while active; stop glyph when publishing is off or
+            // we're signed out, so the panel shows the state at a glance.
+            let icon = if self.app.config.enabled && matches!(self.app.account, Account::Ready(_)) {
+                "emblem-music-symbolic"
+            } else {
+                "media-playback-stop-symbolic"
+            };
+            self.core
+                .applet
+                .icon_button(icon)
+                .on_press(Message::TogglePopup)
+                .into()
+        }
+
+        fn view_window(&self, _id: Id) -> Element<'_, Message> {
+            self.core.applet.popup_container(self.app.content()).into()
+        }
+
+        fn subscription(&self) -> Subscription<Message> {
+            Subscription::batch(vec![
+                crate::source::subscription().map(Message::Mpris),
+                self.core()
+                    .watch_config::<Config>(APP_ID)
+                    .map(|update| Message::UpdateConfig(update.config)),
+            ])
+        }
+
+        fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+            match message {
+                Message::TogglePopup => {
+                    if let Some(p) = self.popup.take() {
+                        destroy_popup(p)
+                    } else {
+                        let new_id = Id::unique();
+                        self.popup.replace(new_id);
+                        let mut popup_settings = self.core.applet.get_popup_settings(
+                            self.core.main_window_id().unwrap(),
+                            new_id,
+                            None,
+                            None,
+                            None,
+                        );
+                        popup_settings.positioner.size_limits = Limits::NONE
+                            .max_width(400.0)
+                            .min_width(320.0)
+                            .min_height(160.0)
+                            .max_height(800.0);
+
+                        // Offer a fresh QR if the previous one expired.
+                        let mut tasks = vec![get_popup(popup_settings)];
+                        if matches!(self.app.account, Account::SignedOut)
+                            && !self.app.qr_waiting
+                            && !self.app.connecting
+                        {
+                            tasks.push(self.app.start_qr_login());
+                        }
+                        Task::batch(tasks)
+                    }
+                }
+                Message::PopupClosed(id) => {
+                    if self.popup.as_ref() == Some(&id) {
+                        self.popup = None;
+                    }
+                    Task::none()
+                }
+                other => self.app.update(other),
+            }
+        }
+
+        fn style(&self) -> Option<cosmic::iced::theme::Style> {
+            Some(cosmic::applet::style())
+        }
+    }
+}
+
+/// Windows: a normal libcosmic window holding the controls. (A tray icon and
+/// tray-anchored popup are a later increment; for now the window shows the
+/// controls directly.)
+#[cfg(not(target_os = "linux"))]
+mod windows {
+    use super::*;
+
+    pub struct Shell {
+        core: cosmic::Core,
+        app: AppCore,
+    }
+
+    impl cosmic::Application for Shell {
+        type Executor = cosmic::executor::Default;
+        type Flags = ();
+        type Message = Message;
+
+        const APP_ID: &'static str = APP_ID;
+
+        fn core(&self) -> &cosmic::Core {
+            &self.core
+        }
+
+        fn core_mut(&mut self) -> &mut cosmic::Core {
+            &mut self.core
+        }
+
+        fn init(core: cosmic::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Message>>) {
+            let (app, task) = AppCore::new();
+            (Shell { core, app }, task)
+        }
+
+        fn view(&self) -> Element<'_, Message> {
+            widget::container(self.app.content()).padding(12).into()
+        }
+
+        fn subscription(&self) -> Subscription<Message> {
+            crate::source::subscription().map(Message::Mpris)
+        }
+
+        fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+            self.app.update(message)
+        }
+    }
 }

@@ -1,6 +1,5 @@
 //! NIP-46 session management and NIP-38 status publishing.
 
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use nostr_connect::client::NostrConnect;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::mpris::Track;
+use crate::track::Track;
 
 /// NIP-38 user status kind.
 const STATUS_KIND: Kind = Kind::Custom(30315);
@@ -23,7 +22,8 @@ pub const QR_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Fallback status lifetime when the player does not report track length.
 const FALLBACK_EXPIRY: Duration = Duration::from_secs(600);
 
-/// Persisted NIP-46 session, stored with 0600 permissions.
+/// Persisted NIP-46 session. On Unix the file is created with 0600
+/// permissions; on Windows it relies on the per-user `%APPDATA%` location.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     /// Hex secret key of the *local client* keypair (not the user's key).
@@ -53,7 +53,12 @@ pub fn save_session(session: &Session) -> std::io::Result<()> {
     }
     let raw = serde_json::to_string_pretty(session).expect("session serializes");
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(0o600);
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     use std::io::Write;
     options.open(path)?.write_all(raw.as_bytes())
 }
