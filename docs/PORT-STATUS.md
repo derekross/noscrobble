@@ -6,9 +6,11 @@ Working branch: **`adding-windows-support`** (off `main`). Resume here.
 
 noscrobble is being ported from a Linux-only COSMIC applet to also run on
 Windows, keeping one universal codebase (`cfg` confined to wiring). Four of five
-v1 features are built and committed. The dev machine is **Windows-only** — the
-Windows build is verified here; **the Linux build has not been compiled since the
-refactor** and needs a Linux/CI check.
+v1 features are built and committed. The dev machine is **Windows-only**, so the
+Windows build is verified here; the **Linux applet build was re-verified on a
+Pop!_OS x86_64 box (queenbee)** after the refactor — `cargo build` and
+`cargo clippy --all-features` both green. A GitHub Actions Linux CI job to make
+that check automatic is still to be written (see recommended next steps).
 
 ## Environment (already set up on this machine)
 
@@ -35,7 +37,7 @@ refactor** and needs a Linux/CI check.
 | Feature | Status | Verified |
 |---|---|---|
 | Q-view-reducibility spike | ✅ done | libcosmic widgets + `app::run` compile AND run on windows-msvc (docs/SPIKE-view-reducibility.md) |
-| Universal core + Windows shell | ✅ committed | Windows build+run; **Linux NOT compiled** |
+| Universal core + Windows shell | ✅ committed | Windows build+run; Linux applet re-verified on queenbee (`cargo build` + `cargo clippy` green) |
 | SMTC now-playing source | ✅ committed | Real detection confirmed (synthetic producer + user's real "derpy.exe" track) |
 | ConfigStore (settings persist) | ✅ committed | Round-trip test + real app (no more cosmic-config errors) |
 | Tray shell | ✅ committed, ⚠️ interactive retest pending | Builds+runs+tray created. See below. |
@@ -117,7 +119,10 @@ Kill instances between tests (avoid multi-instance confusion):
 1. **Click-test the tray popup** (Show/left-click reopen after X-close) and the
    **Start-at-login toggle** (click on → confirm the Run-key value appears →
    log out/in → confirm it starts tray-only). Both need a human at the keyboard.
-2. **Linux CI** — GitHub Actions job (apt install libcosmic deps) to compile the
-   applet target; closes the biggest unverified risk (applet split + config
-   `cfg_attr`). This is the highest-value de-risk.
+2. **Linux CI** — GitHub Actions job to make the Linux applet compile check
+   automatic. The build itself is now proven green on queenbee (Pop!_OS x86_64,
+   Rust 1.97); this step just codifies it. Working apt deps (no `libssl-dev` —
+   rustls path; no GTK — tray-icon is `cfg(not(linux))`):
+   `build-essential pkg-config libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libudev-dev`.
+   Then `cargo build` + `cargo clippy --all-features`.
 3. Tray polish: Q-popup-anchor.

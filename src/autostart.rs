@@ -7,6 +7,8 @@
 
 /// Flag the registered launch command carries so an auto-started instance
 /// starts tray-only instead of popping the window (see the Windows shell).
+/// Only the non-Linux shell reads it; the Linux applet has no autostart path.
+#[cfg(not(target_os = "linux"))]
 pub const AUTOSTART_FLAG: &str = "--autostart";
 
 /// Current start-at-login state, or `None` where the feature is unsupported
