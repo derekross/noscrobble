@@ -61,10 +61,8 @@ after an X-close.
 Also fixed this session: a stray **console window** appeared alongside the app —
 fixed with `#![cfg_attr(windows, windows_subsystem = "windows")]` in main.rs.
 
-The tray icon is the app artwork (`resources/icon.svg`) rasterised at 32×32 via
-resvg — full opacity when publishing, dimmed when idle. The artwork is
-monochrome, so if the taskbar theme makes a near-black icon hard to see, a tint
-is the fallback.
+The tray icon is the original app artwork (`resources/icon.svg`) rasterised at
+32×32 via resvg — full opacity when publishing, dimmed when idle.
 
 Deferred tray items: Q-popup-anchor (position near tray + dismiss on focus-loss).
 

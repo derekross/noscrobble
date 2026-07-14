@@ -907,8 +907,7 @@ mod windows {
 
     /// The app icon (`resources/icon.svg`) rasterised to a 32×32 tray icon:
     /// full opacity when publishing is active, dimmed when idle, so the tray
-    /// still shows the state at a glance. (The artwork is monochrome, so state
-    /// is shown by opacity rather than colour.)
+    /// shows the state at a glance.
     fn make_icon(active: bool) -> Result<Icon, String> {
         use resvg::{tiny_skia, usvg};
 
