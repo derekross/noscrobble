@@ -1,13 +1,12 @@
 use std::time::Duration;
 
-use cosmic::cosmic_config;
 use cosmic::iced::window::Id;
 use cosmic::iced::{Alignment, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nostr_sdk::prelude::{Keys, NostrConnectURI};
 
-use crate::config::{APP_ID, Config};
+use crate::config::{APP_ID, Config, ConfigStore};
 use crate::nostr::{self, Nostr, Session};
 use crate::qr;
 use crate::track::{Snapshot, Track};
@@ -20,7 +19,7 @@ const PUBLISH_DEBOUNCE: Duration = Duration::from_secs(3);
 /// and every domain transition; the platform shells below own only the window
 /// wiring (applet panel + popup on Linux, a window on Windows).
 pub struct AppCore {
-    config_handler: Option<cosmic_config::Config>,
+    config_store: Option<ConfigStore>,
     config: Config,
 
     account: Account,
@@ -78,10 +77,10 @@ impl AppCore {
     /// Build the initial state and the task that starts sign-in (restore a
     /// saved session, or begin a fresh QR login).
     fn new() -> (Self, Task<cosmic::Action<Message>>) {
-        let (config_handler, config) = Config::load();
+        let (config_store, config) = ConfigStore::load();
 
         let mut app = AppCore {
-            config_handler,
+            config_store,
             config,
             account: Account::SignedOut,
             bunker_input: String::new(),
@@ -137,9 +136,7 @@ impl AppCore {
                 return self.sync_status();
             }
             Message::ToggleEnabled(enabled) => {
-                self.set_config(|config, handler| {
-                    let _ = config.set_enabled(handler, enabled);
-                });
+                self.set_config(|config| config.enabled = enabled);
                 return self.sync_status();
             }
             Message::PlayerFilterSelected(index) => {
@@ -151,9 +148,7 @@ impl AppCore {
                         .cloned()
                         .unwrap_or_default()
                 };
-                self.set_config(|config, handler| {
-                    let _ = config.set_player_filter(handler, filter);
-                });
+                self.set_config(|config| config.player_filter = filter);
                 return self.sync_status();
             }
             Message::BunkerInput(value) => {
@@ -336,11 +331,15 @@ impl AppCore {
         }
     }
 
-    fn set_config(&mut self, set: impl FnOnce(&mut Config, &cosmic_config::Config)) {
-        if let Some(handler) = self.config_handler.clone() {
-            set(&mut self.config, &handler);
-        } else {
-            tracing::warn!("no config handler; changes will not persist");
+    fn set_config(&mut self, mutate: impl FnOnce(&mut Config)) {
+        mutate(&mut self.config);
+        match &self.config_store {
+            Some(store) => {
+                if let Err(err) = store.persist(&self.config) {
+                    tracing::warn!(%err, "failed to persist config");
+                }
+            }
+            None => tracing::warn!("no config store; changes will not persist"),
         }
     }
 
