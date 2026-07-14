@@ -44,9 +44,15 @@ git = "https://github.com/pop-os/libcosmic.git"
 default-features = false
 features = ["winit", "wgpu", "multi-window", "tokio"]
 
-# System-tray shell (Windows/non-Linux).
+# System-tray shell (Windows/non-Linux). resvg rasterises the app SVG for the
+# tray icon; it is already in the tree via libcosmic.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.24"
+resvg = "0.45"
+
+# Start-at-login via the per-user Run key (Windows).
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
 
 # SMTC now-playing source (Windows).
 [target.'cfg(windows)'.dependencies.windows]

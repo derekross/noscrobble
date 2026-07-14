@@ -39,7 +39,7 @@ refactor** and needs a Linux/CI check.
 | SMTC now-playing source | ✅ committed | Real detection confirmed (synthetic producer + user's real "derpy.exe" track) |
 | ConfigStore (settings persist) | ✅ committed | Round-trip test + real app (no more cosmic-config errors) |
 | Tray shell | ✅ committed, ⚠️ interactive retest pending | Builds+runs+tray created. See below. |
-| Autostart toggle | ⛔ not started | — |
+| Autostart toggle | ✅ committed | Run-key round-trip verified; `--autostart` boots tray-only (0 windows) vs normal (1 window). Toggle click-path needs the user. |
 | Sign-in E2E on Windows | ⛔ not runtime-tested | shared code compiles; needs a phone signer + relays |
 
 ## Tray shell — where it's at (commit e132625)
@@ -61,8 +61,29 @@ after an X-close.
 Also fixed this session: a stray **console window** appeared alongside the app —
 fixed with `#![cfg_attr(windows, windows_subsystem = "windows")]` in main.rs.
 
-Deferred tray items: Q-popup-anchor (position near tray + dismiss on focus-loss);
-real tray artwork (icons are placeholder colored discs).
+The tray icon is the app artwork (`resources/icon.svg`) rasterised at 32×32 via
+resvg — full opacity when publishing, dimmed when idle. The artwork is
+monochrome, so if the taskbar theme makes a near-black icon hard to see, a tint
+is the fallback.
+
+Deferred tray items: Q-popup-anchor (position near tray + dismiss on focus-loss).
+
+## Autostart — where it's at
+
+Start-at-login is a `Start at login` toggle in the popup (shown only where
+supported, via `autostart::current() -> Option<bool>`). Enabling registers
+`"<exe>" --autostart` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+(no installer, no admin); disabling removes the value. The registry seam is
+`src/autostart.rs` (Windows = `winreg`; other platforms = stub returning `None`).
+
+An auto-started instance carries `--autostart` and starts **tray-only**: the boot
+window is closed the instant its `Opened` event fires (closing it in `init`
+races the runtime's window creation and is dropped). Session persistence already
+handles "resume without re-signing-in".
+
+Verified: winreg round-trip (set→present→unset, idempotent, path quoting); real
+`--autostart` launch shows **0** windows while alive, vs **1** for a normal
+launch. The toggle's own click-path is untested (needs the user, like the tray).
 
 ## How to run/verify on Windows
 
@@ -95,10 +116,11 @@ Kill instances between tests (avoid multi-instance confusion):
 
 ## Recommended next steps (in order)
 
-1. **Click-test the tray popup** (Show/left-click reopen after X-close). Fix if needed.
+1. **Click-test the tray popup** (Show/left-click reopen after X-close) and the
+   **Start-at-login toggle** (click on → confirm the Run-key value appears →
+   log out/in → confirm it starts tray-only). Both need a human at the keyboard.
 2. **Linux CI** — GitHub Actions job (apt install libcosmic deps) to compile the
    applet target; closes the biggest unverified risk (applet split + config
    `cfg_attr`). This is the highest-value de-risk.
-3. **Autostart toggle** — in-app `HKCU\...\Run` toggle (features/autostart.feature).
-4. **Sign-in E2E** on Windows with a real phone signer.
-5. Tray polish: Q-popup-anchor, real icon artwork.
+3. **Sign-in E2E** on Windows with a real phone signer.
+4. Tray polish: Q-popup-anchor.

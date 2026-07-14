@@ -35,6 +35,9 @@ pub struct AppCore {
     player_options: Vec<String>,
     tracks: Vec<Track>,
 
+    /// Start-at-login state, or `None` where unsupported (hides the toggle).
+    autostart: Option<bool>,
+
     /// Key of the track currently published as our status, if any.
     last_published: Option<String>,
     /// Generation counter used to cancel stale debounced publishes.
@@ -60,6 +63,7 @@ pub enum Message {
     UpdateConfig(Config),
     NowPlaying(Snapshot),
     ToggleEnabled(bool),
+    ToggleAutostart(bool),
     PlayerFilterSelected(usize),
     BunkerInput(String),
     SubmitBunker,
@@ -84,6 +88,8 @@ pub enum Message {
     #[cfg(not(target_os = "linux"))]
     WindowOpened(Id),
     #[cfg(not(target_os = "linux"))]
+    WindowShown(Id),
+    #[cfg(not(target_os = "linux"))]
     WindowClosed(Id),
 }
 
@@ -105,6 +111,7 @@ impl AppCore {
             players: Vec::new(),
             player_options: vec!["Any player".to_owned()],
             tracks: Vec::new(),
+            autostart: crate::autostart::current(),
             last_published: None,
             publish_gen: 0,
             publish_note: None,
@@ -135,6 +142,7 @@ impl AppCore {
             | Message::TrayQuit
             | Message::QuitNow
             | Message::WindowOpened(_)
+            | Message::WindowShown(_)
             | Message::WindowClosed(_) => {}
             Message::UpdateConfig(config) => {
                 let changed = self.config != config;
@@ -161,6 +169,13 @@ impl AppCore {
                 self.set_config(|config| config.enabled = enabled);
                 return self.sync_status();
             }
+            Message::ToggleAutostart(enabled) => match crate::autostart::set(enabled) {
+                Ok(()) => self.autostart = Some(enabled),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to update start-at-login");
+                    self.publish_note = Some(format!("Start-at-login failed: {err}"));
+                }
+            },
             Message::PlayerFilterSelected(index) => {
                 let filter = if index == 0 {
                     String::new()
@@ -511,11 +526,19 @@ impl AppCore {
             npub
         };
 
-        let mut list = widget::list_column()
-            .add(widget::settings::item(
-                "Publish now playing",
-                widget::toggler(self.config.enabled).on_toggle(Message::ToggleEnabled),
-            ))
+        let mut list = widget::list_column().add(widget::settings::item(
+            "Publish now playing",
+            widget::toggler(self.config.enabled).on_toggle(Message::ToggleEnabled),
+        ));
+
+        if let Some(on) = self.autostart {
+            list = list.add(widget::settings::item(
+                "Start at login",
+                widget::toggler(on).on_toggle(Message::ToggleAutostart),
+            ));
+        }
+
+        list = list
             .add(widget::settings::item(
                 "Player",
                 widget::dropdown(
@@ -702,6 +725,9 @@ mod windows {
         /// The open popup window, if any. Closing (X) destroys it on this
         /// platform, so the shell reopens a fresh one on demand.
         popup: Option<Id>,
+        /// Boot window to close on its first `Opened` event, for a tray-only
+        /// auto-started launch. `None` once hidden or when not auto-started.
+        hide_on_show: Option<Id>,
         icon_active: bool,
     }
 
@@ -731,13 +757,24 @@ mod windows {
                     None
                 }
             };
-            // The window opened at boot is the initial popup.
-            let popup = core.main_window_id();
+            // An auto-started instance starts tray-only: the boot window is
+            // closed as soon as it opens (see `WindowShown`), leaving no popup.
+            // Otherwise the boot window is the initial popup. The runtime creates
+            // the main window after `init` returns, so closing it here would race
+            // its creation; we wait for its `Opened` event instead.
+            let autostarted = std::env::args().any(|a| a == crate::autostart::AUTOSTART_FLAG);
+            let main_id = core.main_window_id();
+            let (popup, hide_on_show) = if autostarted {
+                (None, main_id)
+            } else {
+                (main_id, None)
+            };
             let shell = Shell {
                 core,
                 app,
                 tray,
                 popup,
+                hide_on_show,
                 icon_active: active,
             };
             (shell, task)
@@ -770,6 +807,17 @@ mod windows {
                     std::process::exit(0)
                 }
                 Message::WindowOpened(id) => window::gain_focus(id),
+                Message::WindowShown(id) => {
+                    // A tray-only auto-started launch closes its boot window the
+                    // moment it opens, so the app lives purely in the tray.
+                    if self.hide_on_show == Some(id) {
+                        self.hide_on_show = None;
+                        self.popup = None;
+                        window::close(id)
+                    } else {
+                        Task::none()
+                    }
+                }
                 Message::WindowClosed(id) => {
                     if self.popup == Some(id) {
                         self.popup = None;
@@ -857,39 +905,50 @@ mod windows {
             .map_err(|e| e.to_string())
     }
 
-    /// A 32×32 placeholder tray icon: green disc when publishing is active, grey
-    /// when idle. (Real artwork is a later polish item.)
+    /// The app icon (`resources/icon.svg`) rasterised to a 32×32 tray icon:
+    /// full opacity when publishing is active, dimmed when idle, so the tray
+    /// still shows the state at a glance. (The artwork is monochrome, so state
+    /// is shown by opacity rather than colour.)
     fn make_icon(active: bool) -> Result<Icon, String> {
-        const S: usize = 32;
-        let (r, g, b) = if active { (46u8, 204, 113) } else { (128u8, 128, 128) };
-        let center = (S as f32 - 1.0) / 2.0;
-        let radius = 14.0f32;
-        let mut rgba = vec![0u8; S * S * 4];
-        for y in 0..S {
-            for x in 0..S {
-                let dx = x as f32 - center;
-                let dy = y as f32 - center;
-                if dx * dx + dy * dy <= radius * radius {
-                    let i = (y * S + x) * 4;
-                    rgba[i] = r;
-                    rgba[i + 1] = g;
-                    rgba[i + 2] = b;
-                    rgba[i + 3] = 255;
-                }
-            }
+        use resvg::{tiny_skia, usvg};
+
+        const SVG: &[u8] = include_bytes!("../resources/icon.svg");
+        const S: u32 = 32;
+
+        let tree = usvg::Tree::from_data(SVG, &usvg::Options::default())
+            .map_err(|e| e.to_string())?;
+        let mut pixmap = tiny_skia::Pixmap::new(S, S).ok_or("pixmap allocation failed")?;
+
+        // Fit the SVG's viewBox into the square, centred.
+        let size = tree.size();
+        let scale = (S as f32 / size.width()).min(S as f32 / size.height());
+        let tx = (S as f32 - size.width() * scale) / 2.0;
+        let ty = (S as f32 - size.height() * scale) / 2.0;
+        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+        // tray-icon wants straight (un-premultiplied) RGBA.
+        let mut rgba = Vec::with_capacity((S * S * 4) as usize);
+        for px in pixmap.pixels() {
+            let c = px.demultiply();
+            let alpha = if active { c.alpha() } else { c.alpha() / 3 };
+            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), alpha]);
         }
-        Icon::from_rgba(rgba, S as u32, S as u32).map_err(|e| e.to_string())
+        Icon::from_rgba(rgba, S, S).map_err(|e| e.to_string())
     }
 
-    /// Track when the popup window is destroyed (e.g. the user clicks X) so the
-    /// next activation reopens a fresh one.
+    /// Track window open/close: `Opened` lets an auto-started launch hide its
+    /// boot window; `Closed` (e.g. the user clicks X) lets the next activation
+    /// reopen a fresh popup.
     fn window_close_events() -> Subscription<Message> {
-        event::listen_with(|event, _status, id| {
-            if let cosmic::iced::Event::Window(window::Event::Closed) = event {
-                Some(Message::WindowClosed(id))
-            } else {
-                None
+        event::listen_with(|event, _status, id| match event {
+            cosmic::iced::Event::Window(window::Event::Opened { .. }) => {
+                Some(Message::WindowShown(id))
             }
+            cosmic::iced::Event::Window(window::Event::Closed) => {
+                Some(Message::WindowClosed(id))
+            }
+            _ => None,
         })
     }
 
