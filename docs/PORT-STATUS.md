@@ -1,0 +1,104 @@
+# Windows port — status & handoff
+
+Working branch: **`adding-windows-support`** (off `main`). Resume here.
+
+## TL;DR
+
+noscrobble is being ported from a Linux-only COSMIC applet to also run on
+Windows, keeping one universal codebase (`cfg` confined to wiring). Four of five
+v1 features are built and committed. The dev machine is **Windows-only** — the
+Windows build is verified here; **the Linux build has not been compiled since the
+refactor** and needs a Linux/CI check.
+
+## Environment (already set up on this machine)
+
+- rustup + `stable-x86_64-pc-windows-msvc` (rustc 1.97) — installed via winget.
+- MSVC C++ Build Tools 2022 + Windows SDK — installed via winget.
+- `cargo` is at `~/.cargo/bin`; prepend it to PATH in each shell:
+  `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"`.
+- Build: `cargo build` (from repo root). Runs on windows-msvc.
+- The libcosmic dep tree is large but cached; incremental app builds are ~10s.
+
+## Architecture (see docs/CONCEPT.md)
+
+- One crate. Platform-neutral core: `qr.rs`, `track.rs` (Track/Snapshot),
+  `nostr.rs` (publish/session), and `AppCore` in `app.rs` (state + update logic
+  + shared content views `view_ready`/`view_signed_out`/`content`).
+- Seams (cfg confined to these):
+  - `source.rs` — now-playing: `mpris.rs` (Linux) / `smtc.rs` (Windows).
+  - `config.rs` `ConfigStore` — cosmic-config (Linux) / `%APPDATA%` JSON (Windows).
+  - `app.rs` shell: Linux applet (`mod linux`) / Windows tray+window (`mod windows`).
+  - `main.rs` entry: `applet::run` (Linux) / `app::run` (Windows).
+
+## v1 feature status
+
+| Feature | Status | Verified |
+|---|---|---|
+| Q-view-reducibility spike | ✅ done | libcosmic widgets + `app::run` compile AND run on windows-msvc (docs/SPIKE-view-reducibility.md) |
+| Universal core + Windows shell | ✅ committed | Windows build+run; **Linux NOT compiled** |
+| SMTC now-playing source | ✅ committed | Real detection confirmed (synthetic producer + user's real "derpy.exe" track) |
+| ConfigStore (settings persist) | ✅ committed | Round-trip test + real app (no more cosmic-config errors) |
+| Tray shell | ✅ committed, ⚠️ interactive retest pending | Builds+runs+tray created. See below. |
+| Autostart toggle | ⛔ not started | — |
+| Sign-in E2E on Windows | ⛔ not runtime-tested | shared code compiles; needs a phone signer + relays |
+
+## Tray shell — where it's at (commit e132625)
+
+Model: tray icon (green/grey disc, state-reflecting) + right-click menu
+(Show, Quit). Window is an **on-demand popup**: X destroys the surface on this
+platform (confirmed via libcosmic source — `on_close_requested` fires on
+`SurfaceClosed`, i.e. post-close, not a veto), so the shell opens a fresh window
+via `window::open` and renders it through `view_window`, tracking close via a
+`window::Event::Closed` subscription.
+
+**User-tested the FIRST version** and found: left-click toggle ✅, right-click
+menu ✅, close→stays-alive ✅, Quit ✅, but **menu "Show" did not reopen the
+window after X-close** (set_mode can't revive a destroyed surface). The commit
+above **reworks to the popup model to fix that** but the fix is **NOT yet
+click-tested**. NEXT: relaunch and confirm Show / left-click reopen the popup
+after an X-close.
+
+Also fixed this session: a stray **console window** appeared alongside the app —
+fixed with `#![cfg_attr(windows, windows_subsystem = "windows")]` in main.rs.
+
+Deferred tray items: Q-popup-anchor (position near tray + dismiss on focus-loss);
+real tray artwork (icons are placeholder colored discs).
+
+## How to run/verify on Windows
+
+```
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+cargo build
+# logging still reaches redirected files despite windows_subsystem:
+$env:RUST_LOG = "noscrobble=debug"
+Start-Process target\debug\noscrobble.exe -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+# SMTC readings log as: noscrobble::smtc: smtc state changed snapshot=...
+```
+
+Kill instances between tests (avoid multi-instance confusion):
+`Get-Process noscrobble | Stop-Process -Force`.
+
+## Key gotchas / decisions
+
+- **a11y is broken on windows-msvc** at this libcosmic pin (stale `wash2/accesskit`
+  fork, E0782). Do NOT add the `a11y` feature to the Windows libcosmic deps.
+- **libcosmic has no Windows/macOS CI** — re-run the spike when bumping the pin.
+- **SMTC threading**: WinRT calls block + need COM; `smtc.rs` polls on a dedicated
+  MTA thread bridged to the subscription over a tokio channel.
+- **Config on Windows**: cosmic-config does NOT work there; `ConfigStore` uses
+  `%APPDATA%\noscrobble\config.json`. Session file: `%APPDATA%\noscrobble\session.json`
+  (0600 compiled out off-Unix).
+- **Message enum** has cfg-gated variants (TogglePopup/PopupClosed = Linux-only;
+  Tray*/Window* = non-Linux). Unused-on-Linux warning for the former is expected.
+- Throwaway probes in scratchpad: `cosmic-win-probe` (widget+runner spikes),
+  `smtc-producer` (SMTC verification). Not in the repo.
+
+## Recommended next steps (in order)
+
+1. **Click-test the tray popup** (Show/left-click reopen after X-close). Fix if needed.
+2. **Linux CI** — GitHub Actions job (apt install libcosmic deps) to compile the
+   applet target; closes the biggest unverified risk (applet split + config
+   `cfg_attr`). This is the highest-value de-risk.
+3. **Autostart toggle** — in-app `HKCU\...\Run` toggle (features/autostart.feature).
+4. **Sign-in E2E** on Windows with a real phone signer.
+5. Tray polish: Q-popup-anchor, real icon artwork.
