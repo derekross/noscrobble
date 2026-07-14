@@ -40,7 +40,7 @@ refactor** and needs a Linux/CI check.
 | ConfigStore (settings persist) | ✅ committed | Round-trip test + real app (no more cosmic-config errors) |
 | Tray shell | ✅ committed, ⚠️ interactive retest pending | Builds+runs+tray created. See below. |
 | Autostart toggle | ✅ committed | Run-key round-trip verified; `--autostart` boots tray-only (0 windows) vs normal (1 window). Toggle click-path needs the user. |
-| Sign-in E2E on Windows | ⛔ not runtime-tested | shared code compiles; needs a phone signer + relays |
+| Sign-in E2E on Windows | ✅ verified | Live NIP-46 QR login with a real phone signer: approve → NIP-38 status published → confirmed by fetching `30315:<pubkey>:music` back off the relays. Session persists and restore-on-relaunch resumes signed-in (no re-scan) and re-publishes. |
 
 ## Tray shell — where it's at (commit e132625)
 
@@ -120,5 +120,4 @@ Kill instances between tests (avoid multi-instance confusion):
 2. **Linux CI** — GitHub Actions job (apt install libcosmic deps) to compile the
    applet target; closes the biggest unverified risk (applet split + config
    `cfg_attr`). This is the highest-value de-risk.
-3. **Sign-in E2E** on Windows with a real phone signer.
-4. Tray polish: Q-popup-anchor.
+3. Tray polish: Q-popup-anchor.
