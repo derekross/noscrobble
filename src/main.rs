@@ -8,6 +8,9 @@ mod track;
 #[cfg(target_os = "linux")]
 mod mpris;
 
+#[cfg(target_os = "windows")]
+mod smtc;
+
 fn main() -> cosmic::iced::Result {
     tracing_subscriber::fmt()
         .with_env_filter(

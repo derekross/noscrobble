@@ -59,7 +59,7 @@ pub enum Message {
     TogglePopup,
     PopupClosed(Id),
     UpdateConfig(Config),
-    Mpris(Snapshot),
+    NowPlaying(Snapshot),
     ToggleEnabled(bool),
     PlayerFilterSelected(usize),
     BunkerInput(String),
@@ -122,7 +122,7 @@ impl AppCore {
                     return self.sync_status();
                 }
             }
-            Message::Mpris(snapshot) => {
+            Message::NowPlaying(snapshot) => {
                 self.players = snapshot
                     .players
                     .iter()
@@ -596,7 +596,7 @@ mod linux {
 
         fn subscription(&self) -> Subscription<Message> {
             Subscription::batch(vec![
-                crate::source::subscription().map(Message::Mpris),
+                crate::source::subscription().map(Message::NowPlaying),
                 self.core()
                     .watch_config::<Config>(APP_ID)
                     .map(|update| Message::UpdateConfig(update.config)),
@@ -688,7 +688,7 @@ mod windows {
         }
 
         fn subscription(&self) -> Subscription<Message> {
-            crate::source::subscription().map(Message::Mpris)
+            crate::source::subscription().map(Message::NowPlaying)
         }
 
         fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {

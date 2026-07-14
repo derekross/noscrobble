@@ -44,5 +44,15 @@ git = "https://github.com/pop-os/libcosmic.git"
 default-features = false
 features = ["winit", "wgpu", "multi-window", "tokio"]
 
+# SMTC now-playing source (Windows).
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Media_Control",
+    "Foundation",
+    "Foundation_Collections",
+    "Win32_System_Com",
+]
+
 [profile.release]
 lto = "thin"

@@ -12,9 +12,12 @@ pub fn subscription() -> Subscription<Snapshot> {
     {
         crate::mpris::subscription()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        // TODO(smtc): Windows now-playing source. Until then, nothing plays.
+        crate::smtc::subscription()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
         Subscription::none()
     }
 }
