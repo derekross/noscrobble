@@ -75,3 +75,7 @@ nak req -k 30315 --author <your-pubkey> wss://relay.primal.net
 
 You should see your music status; NIP-38-aware clients (Damus, Amethyst,
 Primal) show it on your profile.
+
+## License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
